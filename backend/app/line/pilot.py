@@ -1,4 +1,5 @@
 """Scope live pilot data before persistence, and expose a summary-only feed."""
+
 from __future__ import annotations
 
 import re
@@ -37,6 +38,55 @@ def scoped_payload(payload: dict[str, Any], group: str) -> dict[str, Any]:
             and isinstance(event["message"].get("text"), str)
         ],
     }
+
+
+def inspect_owner_probe(
+    request: Request, payload: dict[str, Any], owner_id: str, expected_group_id: str
+) -> None:
+    """Only recognize the verified owner's exact probe after signature validation.
+
+    Keep one expiring diagnostic in memory. No chat content or user ID is retained.
+    """
+    events = payload.get("events")
+    if not owner_id or not isinstance(events, list):
+        return
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "message":
+            continue
+        message, source = event.get("message"), event.get("source")
+        if not isinstance(message, dict) or not isinstance(source, dict):
+            continue
+        if (
+            source.get("userId") == owner_id
+            and message.get("type") == "text"
+            and message.get("text") == "【淡水倉收訊測試】"
+        ):
+            channel = source.get("groupId") or source.get("roomId")
+            if isinstance(channel, str) and re.fullmatch(r"[CR][0-9a-fA-F]{32}", channel):
+                request.app.state.line_pilot_last_probe = (
+                    datetime.now(UTC),
+                    source.get("type"),
+                    channel,
+                    channel == expected_group_id,
+                )
+
+
+@router.get("/probe-diagnostic")
+def probe_diagnostic(request: Request) -> dict[str, Any]:
+    settings = request.app.state.settings
+    token = settings.line_pilot_report_token
+    supplied = request.headers.get("X-Line-Pilot-Token", "")
+    if (
+        not settings.line_pilot_enabled
+        or not token
+        or not compare_digest(token.encode(), supplied.encode())
+    ):
+        raise HTTPException(404)
+    result = getattr(request.app.state, "line_pilot_last_probe", None)
+    if result and result[0] >= datetime.now(UTC) - timedelta(minutes=20):
+        when, kind, channel, matches = result
+        return {"at": when, "source_type": kind, "candidate_id": channel, "matches": matches}
+    return {"at": None}
 
 
 @router.get("/updates")

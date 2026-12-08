@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     line_pilot_enabled: bool = False
     line_pilot_group_id: str = Field(default="", repr=False)
     line_pilot_report_token: str = Field(default="", repr=False)
+    line_pilot_probe_owner_id: str = Field(default="", repr=False)
     line_stale_hours: int = Field(default=24, ge=1, le=168)
     gmail_client_id: str = Field(default="", repr=False)
     gmail_client_secret: str = Field(default="", repr=False)

@@ -35,8 +35,8 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, correlation_id
 from app.db import Database
 from app.dependencies import JobQueueDependency, SessionDependency
+from app.line.pilot import inspect_owner_probe, scoped_payload
 from app.line.pilot import router as line_pilot_router
-from app.line.pilot import scoped_payload
 from app.line.security import verify_signature
 from app.metrics import (
     LINE_EVENTS_ACCEPTED,
@@ -223,6 +223,12 @@ def create_app(
             )
 
         if resolved_settings.line_pilot_enabled:
+            inspect_owner_probe(
+                request,
+                payload,
+                resolved_settings.line_pilot_probe_owner_id,
+                resolved_settings.line_pilot_group_id,
+            )
             payload = scoped_payload(payload, resolved_settings.line_pilot_group_id)
 
         result = ingest_line_payload(
