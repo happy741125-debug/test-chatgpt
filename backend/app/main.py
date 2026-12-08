@@ -35,6 +35,8 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, correlation_id
 from app.db import Database
 from app.dependencies import JobQueueDependency, SessionDependency
+from app.line.pilot import router as line_pilot_router
+from app.line.pilot import scoped_payload
 from app.line.security import verify_signature
 from app.metrics import (
     LINE_EVENTS_ACCEPTED,
@@ -121,6 +123,7 @@ def create_app(
     app.include_router(gowarehouse_governance_router)
     app.include_router(case_history_router)
     app.include_router(intelligence_router)
+    app.include_router(line_pilot_router)
     app.include_router(management_router)
     app.include_router(operations_router)
     app.include_router(operational_performance_router)
@@ -219,10 +222,13 @@ def create_app(
                 detail={"error_code": "INVALID_PAYLOAD"},
             )
 
+        if resolved_settings.line_pilot_enabled:
+            payload = scoped_payload(payload, resolved_settings.line_pilot_group_id)
+
         result = ingest_line_payload(
             session,
             payload,
-            silent_mode=resolved_settings.line_silent_mode,
+            silent_mode=resolved_settings.line_pilot_enabled or resolved_settings.line_silent_mode,
             retention_days=resolved_settings.raw_event_retention_days,
             attachment_retention_days=resolved_settings.attachment_retention_days,
             attachment_max_bytes=resolved_settings.attachment_max_bytes,
