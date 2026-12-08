@@ -112,7 +112,7 @@ def test_signed_discovery_does_not_ingest_and_expansion_is_exact(monkeypatch):
         line_channel_access_token="fixture-line-access-token",
         line_pilot_enabled=True,
         line_pilot_group_id=primary,
-        line_pilot_discover_group_name="Fixture A",
+        line_pilot_discover_group_name='["Fixture A", "Fixture B"]',
         line_pilot_report_token="fixture-pilot-report-token",
         auto_create_schema=True,
     )
@@ -158,7 +158,9 @@ def test_signed_discovery_does_not_ingest_and_expansion_is_exact(monkeypatch):
             assert not client.get("/api/line-pilot/updates", headers=report).json()["last_message"]
             assert client.get("/api/line-pilot/group-discovery").status_code == 404
             found = client.get("/api/line-pilot/group-discovery", headers=report).json()
-            assert [g["id"] for g in found["candidates"]] == [second]
+            assert found["lookup_status"] == 200
+            assert not found["groups"][1]["candidates"]
+            assert [g["id"] for g in found["groups"][0]["candidates"]] == [second]
             assert outsider["message"]["text"] not in str(found)
             assert len(calls) == 2
             settings.line_pilot_extra_group_ids = second

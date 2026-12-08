@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -11,6 +13,8 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 
 from app.dependencies import SessionDependency
@@ -49,78 +53,153 @@ def scoped_payload(payload: dict[str, Any], group: str, extras: str = "") -> dic
     }
 
 
+def discovery_names(raw: str) -> set[str]:
+    if not raw:
+        return set()
+    if not raw.startswith("["):
+        return {raw}
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        return set()
+    if not isinstance(entries, list) or len(entries) > 25:
+        return set()
+    return {name for name in entries if isinstance(name, str) and 0 < len(name) <= 130}
+
+
+def discovery_key(settings: Any, name: str) -> str:
+    scope = sha256(settings.line_pilot_report_token.encode()).hexdigest()[:20]
+    digest = sha256(name.encode()).hexdigest()
+    return f"line-pilot-discovery:{scope}:{digest}"
+
+
 async def discover_group(request: Request, payload: dict[str, Any]) -> None:
-    """Identify just the nominated named group; never examine message bodies here."""
+    """Record only identities of nominated groups, not their chat messages or members."""
     state = request.app.state
     settings = state.settings
-    name = settings.line_pilot_discover_group_name
+    names = discovery_names(settings.line_pilot_discover_group_name)
     token = settings.line_channel_access_token
     events = payload.get("events")
-    if not name or not token or not isinstance(events, list):
+    if not names or not token or not settings.line_pilot_report_token:
+        return
+    if not isinstance(events, list):
         return
     now = monotonic()
     cache = getattr(state, "line_discovery_seen", {})
-    cache = {group: until for group, until in cache.items() if until > now}
+    for key, until in tuple(cache.items()):
+        if until <= now:
+            cache.pop(key, None)
     state.line_discovery_seen = cache
+    if len(cache) >= 512:
+        return
     existing = allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
-    candidates: list[str] = []
+    candidates: list[tuple[str, bytes]] = []
     for event in events:
         if not isinstance(event, dict) or not isinstance(event.get("source"), dict):
             continue
         source = event["source"]
         group = source.get("groupId")
         if (
-            source.get("type") == "group" and isinstance(group, str)
-            and GROUP_ID.fullmatch(group) and group not in existing
-            and sha256(group.encode()).digest() not in cache and group not in candidates
+            source.get("type") != "group" or not isinstance(group, str)
+            or not GROUP_ID.fullmatch(group) or group in existing
         ):
-            candidates.append(group)
-        if len(candidates) == 3:
+            continue
+        key = sha256(group.encode()).digest()
+        if key in cache:
+            continue
+        cache[key] = now + 60
+        candidates.append((group, key))
+        if len(candidates) == 5 or len(cache) >= 512:
             break
-    if not candidates or len(cache) >= 90:
+    if not candidates:
         return
-    async with httpx.AsyncClient(timeout=1.5, follow_redirects=False, trust_env=False) as client:
-        for group in candidates:
-            key = sha256(group.encode()).digest()
-            cache[key] = now + 60
+
+    async def verify(client: httpx.AsyncClient, group: str, key: bytes) -> None:
+        try:
+            response = await client.get(
+                f"https://api.line.me/v2/bot/group/{group}/summary",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            state.line_discovery_lookup_status = response.status_code
+            response.raise_for_status()
+            summary = response.json()
+        except (httpx.HTTPError, ValueError):
+            return
+        if not isinstance(summary, dict) or summary.get("groupId") != group:
+            return
+        cache[key] = now + 900
+        name = summary.get("groupName")
+        if not isinstance(name, str) or name not in names:
+            return
+        at = datetime.now(UTC)
+        matches = getattr(state, "line_discovery_matches", {})
+        per_name = matches.setdefault(name, {})
+        if len(per_name) >= 5 and group not in per_name:
+            return
+        per_name[group] = at
+        state.line_discovery_matches = matches
+        if settings.app_env != "test":
             try:
-                response = await client.get(
-                    f"https://api.line.me/v2/bot/group/{group}/summary",
-                    headers={"Authorization": f"Bearer {token}"},
-                )
-                response.raise_for_status()
-                summary = response.json()
-            except (httpx.HTTPError, ValueError):
-                continue
-            if not isinstance(summary, dict) or summary.get("groupId") != group:
-                continue
-            cache[key] = now + 900
-            if summary.get("groupName") == name:
-                matches = getattr(state, "line_discovery_matches", {})
-                if len(matches) < 10 or group in matches:
-                    matches[group] = datetime.now(UTC)
-                state.line_discovery_matches = matches
+                async with Redis.from_url(
+                    settings.redis_url, socket_connect_timeout=0.6, socket_timeout=0.6
+                ) as redis:
+                    registry = discovery_key(settings, name)
+                    async with redis.pipeline(transaction=True) as commands:
+                        commands.zadd(registry, {group: at.timestamp()})
+                        commands.zremrangebyrank(registry, 0, -11)
+                        commands.expire(registry, 72 * 3600)
+                        await commands.execute()
+            except (RedisError, OSError, ValueError):
+                pass  # In-memory result is still available for this process.
+
+    async with httpx.AsyncClient(timeout=1.5, follow_redirects=False, trust_env=False) as client:
+        await asyncio.gather(*(verify(client, group, key) for group, key in candidates))
 
 
 @router.get("/group-discovery")
-def group_discovery(request: Request) -> dict[str, Any]:
+async def group_discovery(request: Request) -> dict[str, Any]:
     state = request.app.state
     settings = state.settings
     token = settings.line_pilot_report_token
+    names = discovery_names(settings.line_pilot_discover_group_name)
     if (
-        not settings.line_pilot_enabled or not settings.line_pilot_discover_group_name
+        not settings.line_pilot_enabled or not names
         or not token or not compare_digest(
             token.encode(), request.headers.get("X-Line-Pilot-Token", "").encode()
         )
     ):
         raise HTTPException(404)
-    cutoff = datetime.now(UTC) - timedelta(hours=24)
-    matches = getattr(state, "line_discovery_matches", {})
+    cutoff = datetime.now(UTC) - timedelta(hours=72)
+    local = getattr(state, "line_discovery_matches", {})
+    names_sorted = sorted(names)
+    matches = {name: dict(local.get(name, {})) for name in names_sorted}
+    if settings.app_env != "test":
+        try:
+            async with Redis.from_url(
+                settings.redis_url, socket_connect_timeout=0.6, socket_timeout=0.6,
+                decode_responses=True,
+            ) as redis, redis.pipeline(transaction=False) as commands:
+                for name in names_sorted:
+                    commands.zrangebyscore(
+                        discovery_key(settings, name), cutoff.timestamp(), "+inf",
+                        withscores=True,
+                    )
+                for name, entries in zip(names_sorted, await commands.execute(), strict=True):
+                    for group, at in entries:
+                        if GROUP_ID.fullmatch(group):
+                            matches[name][group] = datetime.fromtimestamp(at, tz=UTC)
+        except (RedisError, OSError, ValueError):
+            pass
     return {
-        "name": settings.line_pilot_discover_group_name,
-        "candidates": [
-            {"id": group, "verified_at": at} for group, at in matches.items() if at >= cutoff
+        "groups": [
+            {"name": name, "candidates": [
+                {"id": group, "verified_at": at}
+                for group, at in sorted(matches[name].items()) if at >= cutoff
+            ]}
+            for name in names_sorted
         ],
+        "lookup_configured": bool(settings.line_channel_access_token),
+        "lookup_status": getattr(state, "line_discovery_lookup_status", None),
     }
 
 
