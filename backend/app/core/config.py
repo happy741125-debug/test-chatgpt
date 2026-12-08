@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     line_silent_mode: bool = True
     line_pilot_enabled: bool = False
     line_pilot_group_id: str = Field(default="", repr=False)
+    line_pilot_extra_group_ids: str = Field(default="", repr=False)
+    line_pilot_discover_group_name: str = Field(default="", repr=False)
     line_pilot_report_token: str = Field(default="", repr=False)
     line_pilot_probe_owner_id: str = Field(default="", repr=False)
     line_stale_hours: int = Field(default=24, ge=1, le=168)

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from secrets import compare_digest
+from time import monotonic
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import func, select
 
@@ -19,9 +22,15 @@ GROUP_ID = re.compile(r"C[0-9a-fA-F]{32}")
 PROBE_WORDS = ("TSW-1208", "淡水倉通知測試", "淡水倉收訊測試", "淡水倉試跑測試")
 
 
-def scoped_payload(payload: dict[str, Any], group: str) -> dict[str, Any]:
+def allowed_ids(group: str, extras: str = "") -> tuple[str, ...]:
+    ids = (group, *(part.strip() for part in extras.split(",") if part.strip()))
+    return tuple(dict.fromkeys(ids)) if all(GROUP_ID.fullmatch(g) for g in ids) else ()
+
+
+def scoped_payload(payload: dict[str, Any], group: str, extras: str = "") -> dict[str, Any]:
     raw = payload.get("events")
-    if not GROUP_ID.fullmatch(group) or not isinstance(raw, list):
+    groups = allowed_ids(group, extras)
+    if not groups or not isinstance(raw, list):
         return {**payload, "events": []}
     return {
         **payload,
@@ -32,10 +41,85 @@ def scoped_payload(payload: dict[str, Any], group: str) -> dict[str, Any]:
             and event.get("type") == "message"
             and isinstance(event.get("source"), dict)
             and event["source"].get("type") == "group"
-            and event["source"].get("groupId") == group
+            and event["source"].get("groupId") in groups
             and isinstance(event.get("message"), dict)
             and event["message"].get("type") == "text"
             and isinstance(event["message"].get("text"), str)
+        ],
+    }
+
+
+async def discover_group(request: Request, payload: dict[str, Any]) -> None:
+    """Identify just the nominated named group; never examine message bodies here."""
+    state = request.app.state
+    settings = state.settings
+    name = settings.line_pilot_discover_group_name
+    token = settings.line_channel_access_token
+    events = payload.get("events")
+    if not name or not token or not isinstance(events, list):
+        return
+    now = monotonic()
+    cache = getattr(state, "line_discovery_seen", {})
+    cache = {group: until for group, until in cache.items() if until > now}
+    state.line_discovery_seen = cache
+    existing = allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
+    candidates: list[str] = []
+    for event in events:
+        if not isinstance(event, dict) or not isinstance(event.get("source"), dict):
+            continue
+        source = event["source"]
+        group = source.get("groupId")
+        if (
+            source.get("type") == "group" and isinstance(group, str)
+            and GROUP_ID.fullmatch(group) and group not in existing
+            and sha256(group.encode()).digest() not in cache and group not in candidates
+        ):
+            candidates.append(group)
+        if len(candidates) == 3:
+            break
+    if not candidates or len(cache) >= 90:
+        return
+    async with httpx.AsyncClient(timeout=1.5, follow_redirects=False, trust_env=False) as client:
+        for group in candidates:
+            key = sha256(group.encode()).digest()
+            cache[key] = now + 60
+            try:
+                response = await client.get(
+                    f"https://api.line.me/v2/bot/group/{group}/summary",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                response.raise_for_status()
+                summary = response.json()
+            except (httpx.HTTPError, ValueError):
+                continue
+            if not isinstance(summary, dict) or summary.get("groupId") != group:
+                continue
+            cache[key] = now + 900
+            if summary.get("groupName") == name:
+                matches = getattr(state, "line_discovery_matches", {})
+                if len(matches) < 10 or group in matches:
+                    matches[group] = datetime.now(UTC)
+                state.line_discovery_matches = matches
+
+
+@router.get("/group-discovery")
+def group_discovery(request: Request) -> dict[str, Any]:
+    state = request.app.state
+    settings = state.settings
+    token = settings.line_pilot_report_token
+    if (
+        not settings.line_pilot_enabled or not settings.line_pilot_discover_group_name
+        or not token or not compare_digest(
+            token.encode(), request.headers.get("X-Line-Pilot-Token", "").encode()
+        )
+    ):
+        raise HTTPException(404)
+    cutoff = datetime.now(UTC) - timedelta(hours=24)
+    matches = getattr(state, "line_discovery_matches", {})
+    return {
+        "name": settings.line_pilot_discover_group_name,
+        "candidates": [
+            {"id": group, "verified_at": at} for group, at in matches.items() if at >= cutoff
         ],
     }
 
@@ -90,21 +174,27 @@ def probe_diagnostic(request: Request) -> dict[str, Any]:
 
 
 @router.get("/updates")
-def updates(request: Request, session: SessionDependency) -> dict[str, Any]:
+def updates(
+    request: Request, session: SessionDependency, group_id: str | None = None
+) -> dict[str, Any]:
     settings = request.app.state.settings
     token = settings.line_pilot_report_token
     supplied = request.headers.get("X-Line-Pilot-Token", "")
     if (
         not settings.line_pilot_enabled
-        or not GROUP_ID.fullmatch(settings.line_pilot_group_id)
+        or not allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
         or not token
         or not compare_digest(token.encode(), supplied.encode())
     ):
         raise HTTPException(404)
 
+    selected = group_id or settings.line_pilot_group_id
+    groups = allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
+    if selected not in groups:
+        raise HTTPException(404)
     now = datetime.now(UTC)
     group_scope = (
-        Channel.external_channel_id == settings.line_pilot_group_id,
+        Channel.external_channel_id == selected,
         Channel.platform == "LINE",
         Message.platform == "LINE",
     )
@@ -142,7 +232,7 @@ def updates(request: Request, session: SessionDependency) -> dict[str, Any]:
         .where(
             IntelligenceSource.intelligence_id == IntelligenceObject.id,
             (
-                (Channel.external_channel_id != settings.line_pilot_group_id)
+                (Channel.external_channel_id != selected)
                 | (Channel.platform != "LINE")
                 | (Message.platform != "LINE")
             ),

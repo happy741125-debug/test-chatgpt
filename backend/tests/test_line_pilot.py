@@ -99,3 +99,82 @@ def test_diagnostic_only_records_exact_owner_probe_without_ingesting_outside_gro
             assert count(database, Message) == 0
     finally:
         database.engine.dispose()
+
+
+def test_signed_discovery_does_not_ingest_and_expansion_is_exact(monkeypatch):
+    from app.line import pilot
+
+    primary, second, unknown = ("C" + n * 32 for n in "123")
+    settings = Settings(
+        app_env="test",
+        database_url="sqlite+pysqlite:///:memory:",
+        line_channel_secret="test-channel-secret",
+        line_channel_access_token="fixture-line-access-token",
+        line_pilot_enabled=True,
+        line_pilot_group_id=primary,
+        line_pilot_discover_group_name="Fixture A",
+        line_pilot_report_token="fixture-pilot-report-token",
+        auto_create_schema=True,
+    )
+    database = Database(settings.database_url)
+    app = create_app(settings=settings, database=database, queue=InMemoryJobQueue())
+    report = {"X-Line-Pilot-Token": "fixture-pilot-report-token"}
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url, *, headers):
+            assert headers == {"Authorization": "Bearer fixture-line-access-token"}
+            calls.append(url)
+            gid = url.split("/")[-2]
+            return pilot.httpx.Response(
+                200, request=pilot.httpx.Request("GET", url),
+                json={"groupId": gid, "groupName": "Fixture A" if gid == second else "Other"},
+            )
+
+    monkeypatch.setattr(pilot.httpx, "AsyncClient", Client)
+    event = line_payload()["events"][0]
+    event["source"]["groupId"] = second
+    outsider = deepcopy(event)
+    outsider["source"]["groupId"] = unknown
+    outsider["message"]["id"] = "unknown-message"
+    outsider["webhookEventId"] = "unknown-event"
+    try:
+        with TestClient(app) as client:
+            assert client.post("/webhooks/line", json={"events": [event]}).status_code == 401
+            assert calls == []
+            assert signed_request(
+                client, {"events": [event, outsider]}
+            ).json()["events_accepted"] == 0
+            assert count(database, RawEvent) == 0
+            assert not client.get("/api/line-pilot/updates", headers=report).json()["last_message"]
+            assert client.get("/api/line-pilot/group-discovery").status_code == 404
+            found = client.get("/api/line-pilot/group-discovery", headers=report).json()
+            assert [g["id"] for g in found["candidates"]] == [second]
+            assert outsider["message"]["text"] not in str(found)
+            assert len(calls) == 2
+            settings.line_pilot_extra_group_ids = second
+            assert signed_request(
+                client, {"events": [event, outsider]}
+            ).json()["messages_created"] == 1
+            assert count(database, RawEvent) == 1
+            assert not client.get("/api/line-pilot/updates", headers=report).json()["last_message"]
+            second_feed = client.get(
+                "/api/line-pilot/updates", params={"group_id": second}, headers=report
+            )
+            assert second_feed.json()["last_message"]
+            assert client.get(
+                "/api/line-pilot/updates", params={"group_id": unknown}, headers=report
+            ).status_code == 404
+            settings.line_pilot_extra_group_ids = "invalid"
+            assert signed_request(client, {"events": [event]}).json()["events_accepted"] == 0
+    finally:
+        database.engine.dispose()
