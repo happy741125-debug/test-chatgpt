@@ -242,6 +242,9 @@ def create_app(
                 payload["events"][index]["source"]["groupId"] for index in automatic
                 if payload["events"][index]["source"]["groupId"] not in explicit
             )
+            if resolved_settings.line_pilot_digest_since_ms:
+                # A scheduled digest owns analysis; ingestion remains a text recorder.
+                record_only_groups |= frozenset(explicit)
             payload = scoped_payload(
                 payload,
                 resolved_settings.line_pilot_group_id,

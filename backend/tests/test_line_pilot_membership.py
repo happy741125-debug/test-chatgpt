@@ -68,7 +68,7 @@ def test_only_signed_fresh_bot_joins_admit_new_groups() -> None:
             assert count(database, RawEvent) == 2
             assert count(database, Attachment) == 0
             assert count(database, Message) == 2
-            assert count(database, ProcessingJob) == 1
+            assert count(database, ProcessingJob) == 0
             delta = "/api/line-pilot/conversation-delta"
             params = {"group_id": incoming, "since": "2020-01-01T00:00:00+00:00"}
             assert client.get(delta, params=params).status_code == 404
