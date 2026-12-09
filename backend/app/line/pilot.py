@@ -15,10 +15,11 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from app.dependencies import SessionDependency
-from app.models import Channel, IntelligenceObject, IntelligenceSource, Message
+from app.line.pilot_membership import current_join_ms
+from app.models import Channel, IntelligenceObject, IntelligenceSource, LinePilotMembership, Message
 from app.security.redaction import redact_sensitive_text
 
 router = APIRouter(prefix="/api/line-pilot", tags=["line-pilot"])
@@ -31,7 +32,13 @@ def allowed_ids(group: str, extras: str = "") -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids)) if all(GROUP_ID.fullmatch(g) for g in ids) else ()
 
 
-def scoped_payload(payload: dict[str, Any], group: str, extras: str = "") -> dict[str, Any]:
+def scoped_payload(
+    payload: dict[str, Any],
+    group: str,
+    extras: str = "",
+    *,
+    automatic_events: set[int] | None = None,
+) -> dict[str, Any]:
     raw = payload.get("events")
     groups = allowed_ids(group, extras)
     if not groups or not isinstance(raw, list):
@@ -40,12 +47,12 @@ def scoped_payload(payload: dict[str, Any], group: str, extras: str = "") -> dic
         **payload,
         "events": [
             event
-            for event in raw
+            for index, event in enumerate(raw)
             if isinstance(event, dict)
             and event.get("type") == "message"
             and isinstance(event.get("source"), dict)
             and event["source"].get("type") == "group"
-            and event["source"].get("groupId") in groups
+            and (event["source"].get("groupId") in groups or index in (automatic_events or ()))
             and isinstance(event.get("message"), dict)
             and event["message"].get("type") == "text"
             and isinstance(event["message"].get("text"), str)
@@ -252,6 +259,110 @@ def probe_diagnostic(request: Request) -> dict[str, Any]:
     return {"at": None}
 
 
+@router.get("/automatic-groups")
+async def automatic_groups(request: Request, session: SessionDependency) -> dict[str, Any]:
+    settings = request.app.state.settings
+    token = settings.line_pilot_report_token
+    supplied = request.headers.get("X-Line-Pilot-Token", "")
+    cutoff = settings.line_pilot_auto_join_since_ms
+    if not settings.line_pilot_enabled or not token or not compare_digest(
+        token.encode(), supplied.encode()
+    ):
+        raise HTTPException(404)
+    if not cutoff:
+        return {"enabled": False, "groups": []}
+    memberships = session.scalars(select(LinePilotMembership).where(
+        LinePilotMembership.active.is_(True), LinePilotMembership.event_at_ms >= cutoff,
+    ).order_by(LinePilotMembership.group_id)).all()
+    async def lookup(client: httpx.AsyncClient, row: LinePilotMembership) -> dict[str, Any]:
+        name = None
+        if settings.line_channel_access_token:
+            try:
+                response = await client.get(
+                    f"https://api.line.me/v2/bot/group/{row.group_id}/summary",
+                    headers={"Authorization": f"Bearer {settings.line_channel_access_token}"},
+                )
+                response.raise_for_status()
+                item = response.json()
+                if isinstance(item, dict) and item.get("groupId") == row.group_id:
+                    value = item.get("groupName")
+                    if isinstance(value, str):
+                        name = redact_sensitive_text(value[:130])
+            except (httpx.HTTPError, ValueError):
+                pass
+        return {"id": row.group_id, "name": name, "joined_at_ms": row.event_at_ms}
+    limits = httpx.Limits(max_connections=5)
+    async with httpx.AsyncClient(
+        timeout=2, follow_redirects=False, trust_env=False, limits=limits,
+    ) as client:
+        data = await asyncio.gather(*(lookup(client, row) for row in memberships))
+    return {"enabled": True, "groups": data}
+
+
+_ROUTINE = re.compile(r"[\s、，。！!？?～~👍👌]+")
+_ONLY_ACK = {"收到", "了解", "好的", "好", "ok", "okay", "謝謝", "辛苦了"}
+
+
+@router.get("/conversation-delta")
+def conversation_delta(
+    request: Request,
+    session: SessionDependency,
+    group_id: str,
+    since: datetime,
+    after_id: str = "",
+) -> dict[str, Any]:
+    """Bounded single-group text feed for digesting, not a raw webhook export."""
+    settings = request.app.state.settings
+    secret = settings.line_pilot_report_token
+    supplied = request.headers.get("X-Line-Pilot-Token", "")
+    cutoff = settings.line_pilot_digest_since_ms
+    if (
+        not settings.line_pilot_enabled or not cutoff or not secret
+        or not compare_digest(secret.encode(), supplied.encode())
+        or not GROUP_ID.fullmatch(group_id)
+    ):
+        raise HTTPException(404)
+    if since.utcoffset() is None or len(after_id) > 36:
+        raise HTTPException(422)
+    ids = allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
+    if group_id not in ids:
+        joined_at = current_join_ms(session, group_id, settings.line_pilot_auto_join_since_ms)
+        if joined_at is None:
+            raise HTTPException(404)
+        cutoff = max(cutoff, joined_at)
+    start = datetime.fromtimestamp(cutoff / 1000, tz=UTC)
+    # Cursor is received_at rather than LINE's source time, so late arrivals are not missed.
+    rows = session.execute(
+        select(Message.id, Message.received_at, Message.source_created_at, Message.text)
+        .join(Channel, Channel.id == Message.channel_id)
+        .where(
+            Channel.platform == "LINE",
+            Channel.external_channel_id == group_id,
+            Message.platform == "LINE",
+            Message.message_type == "text",
+            Message.source_created_at >= start,
+            or_(Message.received_at > since,
+                and_(Message.received_at == since, Message.id > after_id)),
+        )
+        .order_by(Message.received_at, Message.id)
+        .limit(51)
+    ).all()
+    items = []
+    for mid, _received, happened, value in rows[:50]:
+        cleaned = (redact_sensitive_text((value or "")[:2000]) or "").strip()
+        if not cleaned or _ROUTINE.sub("", cleaned).lower() in _ONLY_ACK:
+            continue
+        items.append({"id": mid, "at": happened, "text": cleaned})
+    end = rows[min(len(rows), 50) - 1] if rows else None
+    cursor = None
+    if end is not None:
+        received = end.received_at
+        if received.utcoffset() is None:  # SQLite stores date-times without a timezone.
+            received = received.replace(tzinfo=UTC)
+        cursor = {"since": received, "after_id": end.id}
+    return {"items": items, "cursor": cursor, "has_more": len(rows) > 50}
+
+
 @router.get("/updates")
 def updates(
     request: Request, session: SessionDependency, group_id: str | None = None
@@ -269,13 +380,18 @@ def updates(
 
     selected = group_id or settings.line_pilot_group_id
     groups = allowed_ids(settings.line_pilot_group_id, settings.line_pilot_extra_group_ids)
+    joined_at = None
     if selected not in groups:
-        raise HTTPException(404)
+        joined = current_join_ms(session, selected, settings.line_pilot_auto_join_since_ms)
+        if joined is None:
+            raise HTTPException(404)
+        joined_at = datetime.fromtimestamp(joined / 1000, tz=UTC)
     now = datetime.now(UTC)
     group_scope = (
         Channel.external_channel_id == selected,
         Channel.platform == "LINE",
         Message.platform == "LINE",
+        *((Message.source_created_at >= joined_at,) if joined_at else ()),
     )
     last_message = session.scalar(
         select(func.max(Message.source_created_at))
@@ -314,6 +430,7 @@ def updates(
                 (Channel.external_channel_id != selected)
                 | (Channel.platform != "LINE")
                 | (Message.platform != "LINE")
+                | ((Message.source_created_at < joined_at) if joined_at else False)
             ),
         )
         .exists()

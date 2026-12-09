@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     line_channel_access_token: str = Field(default="", repr=False)
     line_silent_mode: bool = True
     line_pilot_enabled: bool = False
+    line_pilot_auto_join_since_ms: int = Field(default=0, ge=0)
+    line_pilot_digest_since_ms: int = Field(default=0, ge=0)
     line_pilot_group_id: str = Field(default="", repr=False)
     line_pilot_extra_group_ids: str = Field(default="", repr=False)
     line_pilot_discover_group_name: str = Field(default="", repr=False)

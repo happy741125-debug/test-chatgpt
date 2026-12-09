@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -953,6 +954,14 @@ class Channel(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+
+
+class LinePilotMembership(Base):
+    __tablename__ = "line_pilot_memberships"
+
+    group_id: Mapped[str] = mapped_column(String(33), primary_key=True)
+    event_at_ms: Mapped[int] = mapped_column(BigInteger)
+    active: Mapped[bool] = mapped_column(Boolean)
 
 
 class Conversation(Base):
