@@ -35,8 +35,9 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, correlation_id
 from app.db import Database
 from app.dependencies import JobQueueDependency, SessionDependency
-from app.line.pilot import discover_group, inspect_owner_probe, scoped_payload
+from app.line.pilot import allowed_ids, discover_group, inspect_owner_probe, scoped_payload
 from app.line.pilot import router as line_pilot_router
+from app.line.pilot_membership import filter_automatic_group_events
 from app.line.security import verify_signature
 from app.metrics import (
     LINE_EVENTS_ACCEPTED,
@@ -222,6 +223,7 @@ def create_app(
                 detail={"error_code": "INVALID_PAYLOAD"},
             )
 
+        record_only_groups: frozenset[str] = frozenset()
         if resolved_settings.line_pilot_enabled:
             inspect_owner_probe(
                 request,
@@ -230,10 +232,24 @@ def create_app(
                 resolved_settings.line_pilot_group_id,
             )
             await discover_group(request, payload)
+            automatic = filter_automatic_group_events(
+                session, payload, resolved_settings.line_pilot_auto_join_since_ms
+            )
+            explicit = allowed_ids(
+                resolved_settings.line_pilot_group_id, resolved_settings.line_pilot_extra_group_ids
+            )
+            record_only_groups = frozenset(
+                payload["events"][index]["source"]["groupId"] for index in automatic
+                if payload["events"][index]["source"]["groupId"] not in explicit
+            )
+            if resolved_settings.line_pilot_digest_since_ms:
+                # A scheduled digest owns analysis; ingestion remains a text recorder.
+                record_only_groups |= frozenset(explicit)
             payload = scoped_payload(
                 payload,
                 resolved_settings.line_pilot_group_id,
                 resolved_settings.line_pilot_extra_group_ids,
+                automatic_events=automatic,
             )
 
         result = ingest_line_payload(
@@ -243,6 +259,7 @@ def create_app(
             retention_days=resolved_settings.raw_event_retention_days,
             attachment_retention_days=resolved_settings.attachment_retention_days,
             attachment_max_bytes=resolved_settings.attachment_max_bytes,
+            record_only_group_ids=record_only_groups,
         )
         LINE_EVENTS_ACCEPTED.inc(result.events_accepted)
         LINE_EVENTS_DUPLICATE.inc(result.events_duplicate)

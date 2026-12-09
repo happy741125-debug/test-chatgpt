@@ -41,6 +41,7 @@ def ingest_line_payload(
     retention_days: int = 90,
     attachment_retention_days: int = 90,
     attachment_max_bytes: int = 10_000_000,
+    record_only_group_ids: frozenset[str] = frozenset(),
 ) -> IngestionResult:
     result = IngestionResult()
     events = payload.get("events", [])
@@ -107,7 +108,10 @@ def ingest_line_payload(
             max_bytes=attachment_max_bytes,
         )
         channel = session.get(Channel, message.channel_id)
-        if channel is not None and channel.enabled and channel.monitoring_level != "D":
+        if (
+            channel is not None and channel.enabled and channel.monitoring_level != "D"
+            and normalized.external_channel_id not in record_only_group_ids
+        ):
             job = enqueue_job(
                 session,
                 job_type="build_context",
