@@ -2,6 +2,7 @@
 
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import Image from "next/image";
+import Workbench from "./workbench";
 
 type Card = {
   id: string;
@@ -473,6 +474,7 @@ type OperationalDashboard = {
 };
 
 type DashboardView =
+  | "workbench"
   | "cockpit"
   | "master"
   | "operations"
@@ -487,6 +489,7 @@ type DashboardView =
 type OrderedDashboardView = Exclude<DashboardView, "settings">;
 
 const defaultTabOrder: OrderedDashboardView[] = [
+  "workbench",
   "cockpit",
   "master",
   "operations",
@@ -499,6 +502,7 @@ const defaultTabOrder: OrderedDashboardView[] = [
 ];
 
 const tabLabels: Record<DashboardView, string> = {
+  workbench: "工作台",
   cockpit: "經營管理儀表板",
   master: "營運總表",
   operations: "營運表現",
@@ -967,7 +971,8 @@ export default function Home() {
   const [pwForm, setPwForm] = useState({ current: "", next: "", confirm: "" });
   const [pwBusy, setPwBusy] = useState(false);
   const [lineNamesBusy, setLineNamesBusy] = useState(false);
-  const [view, setView] = useState<DashboardView>("cockpit");
+  const [view, setView] = useState<DashboardView>("workbench");
+  const [requestedWorkItem, setRequestedWorkItem] = useState<string | null>(null);
   const [data, setData] = useState<TodayData | null>(null);
   const [teamDigest, setTeamDigest] = useState<TeamDailyDigest | null>(null);
   const [executive, setExecutive] = useState<ExecutiveDashboard | null>(null);
@@ -1017,7 +1022,7 @@ export default function Home() {
     palletNote: "",
   });
   const [tabOrder, setTabOrder] = useState<OrderedDashboardView[]>(defaultTabOrder);
-  const [defaultView, setDefaultView] = useState<OrderedDashboardView>("cockpit");
+  const [defaultView, setDefaultView] = useState<OrderedDashboardView>("workbench");
   const [draggedTab, setDraggedTab] = useState<OrderedDashboardView | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [cardSources, setCardSources] = useState<Record<string, CardSource[]>>({});
@@ -1640,7 +1645,7 @@ export default function Home() {
 
   function resetInterfacePreferences() {
     saveTabOrder(defaultTabOrder);
-    updateDefaultView("cockpit");
+    updateDefaultView("workbench");
     setNotice("介面偏好已恢復預設值。");
   }
 
@@ -1882,6 +1887,12 @@ export default function Home() {
   }
 
   function openDashboardView(nextView: OrderedDashboardView) {
+    if (nextView !== "workbench" && requestedWorkItem) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("workbench");
+      window.history.replaceState({}, "", url);
+      setRequestedWorkItem(null);
+    }
     if (nextView === "history") {
       openHistory();
       return;
@@ -1946,34 +1957,41 @@ export default function Home() {
 
   useEffect(() => {
     const urlFilters = historyFiltersFromUrl();
-    const restoreHistory = new URLSearchParams(window.location.search).get("view") === "history";
+    const url = new URL(window.location.href);
+    const item = url.searchParams.get("workbench");
+    const workItem = item && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(item) ? item.toLowerCase() : null;
+    const restoreHistory = !workItem && url.searchParams.get("view") === "history";
     const stored = window.sessionStorage.getItem("huoda-admin-token");
     const storedDefault = window.localStorage.getItem("huoda-default-view");
     const storedOrder = window.localStorage.getItem("huoda-tab-order");
     const restoreSession = window.setTimeout(() => {
       const validDefault = defaultTabOrder.includes(storedDefault as OrderedDashboardView)
         ? storedDefault as OrderedDashboardView
-        : "cockpit";
+        : "workbench";
       if (storedOrder) {
         try {
-          const parsed = JSON.parse(storedOrder) as OrderedDashboardView[];
-          if (
-            parsed.length === defaultTabOrder.length
-            && defaultTabOrder.every((item) => parsed.includes(item))
-          ) setTabOrder(parsed);
+          const parsed: unknown = JSON.parse(storedOrder);
+          if (Array.isArray(parsed)) {
+            // Keep prior ordering preferences and insert the new workbench on upgrade.
+            const migrated = parsed.includes("workbench") ? parsed : ["workbench", ...parsed];
+            if (migrated.length === defaultTabOrder.length && defaultTabOrder.every((tab) => migrated.includes(tab))) {
+              setTabOrder(migrated as OrderedDashboardView[]);
+            }
+          }
         } catch {
           window.localStorage.removeItem("huoda-tab-order");
         }
       }
       setDefaultView(validDefault);
       setHistFilters(urlFilters);
-      setView(restoreHistory ? "history" : validDefault);
+      setRequestedWorkItem(workItem);
+      setView(workItem ? "workbench" : restoreHistory ? "history" : validDefault);
       if (stored) {
         setToken(stored);
         setTokenInput(stored);
         void loadAll(stored);
         if (restoreHistory) void loadCaseHistory(true, urlFilters, stored);
-        if (!restoreHistory && validDefault === "imports") void loadGwSummary(stored);
+        if (!restoreHistory && !workItem && validDefault === "imports") void loadGwSummary(stored);
       }
     }, 0);
     return () => window.clearTimeout(restoreSession);
@@ -2510,6 +2528,7 @@ export default function Home() {
             {tabOrder.map((tab) => (
               <button
                 className={view === tab ? "active" : ""}
+                aria-current={view === tab ? "page" : undefined}
                 key={tab}
                 onClick={() => { openDashboardView(tab); setMenuOpen(false); }}
                 type="button"
@@ -2523,6 +2542,8 @@ export default function Home() {
           <div className="workArea">
           {notice && <p className="notice" role="status">{notice}</p>}
           {error && <p className="inlineError" role="alert">{error}</p>}
+
+          {view === "workbench" && <Workbench apiBase={API_BASE} token={token} requestedItem={requestedWorkItem} />}
 
           {view === "cockpit" && (
             <>

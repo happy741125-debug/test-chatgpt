@@ -9,6 +9,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -1478,3 +1479,60 @@ class ProcessingJob(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+
+
+class WorkbenchItem(Base):
+    """A decision suggestion becomes an assigned task only after Ops approval."""
+
+    __tablename__ = "workbench_items"
+    __table_args__ = (
+        UniqueConstraint("source_key", name="uq_workbench_items_source_key"),
+        Index("ix_workbench_items_status_updated", "status", "updated_at", "id"),
+        CheckConstraint(
+            "status IN ('PENDING','OPEN','IN_PROGRESS','BLOCKED','DONE','DISMISSED')",
+            name="ck_workbench_item_status",
+        ),
+        CheckConstraint(
+            "(status IN ('PENDING','DISMISSED') AND owner_name IS NULL AND due_date IS NULL)"
+            " OR (status NOT IN ('PENDING','DISMISSED') AND owner_name IS NOT NULL)",
+            name="ck_workbench_item_assignment",
+        ),
+        CheckConstraint("version >= 1", name="ck_workbench_item_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    source_key: Mapped[str] = mapped_column(String(64))
+    source_type: Mapped[str] = mapped_column(String(12))
+    source_label: Mapped[str] = mapped_column(String(140))
+    source_url: Mapped[str | None] = mapped_column(String(500))
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    title: Mapped[str] = mapped_column(String(180))
+    context: Mapped[str] = mapped_column(Text)
+    suggested_owner: Mapped[str | None] = mapped_column(String(120))
+    suggested_due_date: Mapped[date | None] = mapped_column(Date)
+    owner_name: Mapped[str | None] = mapped_column(String(120))
+    due_date: Mapped[date | None] = mapped_column(Date)
+    note: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="PENDING")
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class WorkbenchDecision(Base):
+    __tablename__ = "workbench_decisions"
+    __table_args__ = (
+        UniqueConstraint("item_id", "version", name="uq_workbench_decisions_item_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    item_id: Mapped[str] = mapped_column(ForeignKey("workbench_items.id", ondelete="RESTRICT"))
+    version: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(12))
+    actor: Mapped[str] = mapped_column(String(20))
+    from_status: Mapped[str | None] = mapped_column(String(16))
+    to_status: Mapped[str] = mapped_column(String(16))
+    note: Mapped[str | None] = mapped_column(Text)
+    owner_name: Mapped[str | None] = mapped_column(String(120))
+    due_date: Mapped[date | None] = mapped_column(Date)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
