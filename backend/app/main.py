@@ -31,6 +31,7 @@ from app.api.revenue import router as revenue_router
 from app.api.source_health import router as source_health_router
 from app.api.weekly_operations import router as weekly_operations_router
 from app.api.weekly_reviews import router as weekly_reviews_router
+from app.api.workbench import router as workbench_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, correlation_id
 from app.db import Database
@@ -132,6 +133,7 @@ def create_app(
     app.include_router(source_health_router)
     app.include_router(weekly_operations_router)
     app.include_router(weekly_reviews_router)
+    app.include_router(workbench_router)
 
     @app.middleware("http")
     async def add_correlation_id(request: Request, call_next):  # type: ignore[no-untyped-def]

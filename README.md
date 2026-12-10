@@ -116,7 +116,7 @@ Repository 根目錄已提供 `render.yaml`，可從 Render 的 **Blueprints** �
 
 AI Gateway 已具備固定格式驗證、Prompt 版本、AI Run 稽核與信心門檻。現階段使用零模型費用的規則分析器，並在既有免費 API 服務中處理 Queue；沒有連接付費模型或建立付費 Worker。Dashboard 也以免費 Static Site 設定交付。實測細節見 [Sprint 04 AI Gateway 基礎驗收](docs/SPRINT-04-EVIDENCE.md)與 [Sprint 05 免費營運情報閉環驗收](docs/SPRINT-05-EVIDENCE.md)。
 
-V3 Dashboard 已上線於 `https://huoda-work-intelligence-dashboard.onrender.com`。同一營運案件只顯示一張可追溯主卡；CEO 駕駛艙與既有每週 Review 功能保留維護，但目前不再擴充派工、催辦、SLA 或主管改善工作流。
+Dashboard 位於 `https://huoda-work-intelligence-dashboard.onrender.com`。同一營運案件保留一張可追溯主卡，並保留 CEO 駕駛艙、營運管理與每週 Review。新增的登入後「工作台」從 LINE 秘書簡報承接待確認的貨達工作，只有管理者確認後才成為任務，不提供自動派工、催辦或 SLA 處分。詳見 [秘書簡報與中台工作台](docs/SECRETARY-WORKBENCH.md)。
 
 V3.2 已加入 LINE／Gmail 收訊健康、附件證據與 90 天保存規則、敏感資訊遮罩、跨日相似案件候選、人工合併／還原與完整稽核。附件原檔不進公開 Repo；OCR、PDF、Excel 原檔內容解析暫不自動開啟。下一輪優先進行 Phase 17 的分類、狀態與變更摘要品質。
 
